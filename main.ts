@@ -1,37 +1,40 @@
-// Rubik's Cube solver v5 (two-phase-max) — make.fun rubiks-cube-solver-01-run-20261206.
+// Rubik's Cube solver v7 (two-phase-max, sweep-wide + rot9 on the first two
+// stuck cubes) — make.fun rubiks-cube-solver-01-run-20261206.
 //
 // Base: Kociemba two-phase search as in the kit's house baseline
 // (baselines/two-phase, cubejs 1.3.2, MIT — see NOTICE), run TWICE per cube:
 // 20,000,000 nodes on the cube itself, 10,000,000 on its inverse, taking the
-// shorter solution. (v4's base was 10M/10M plus a fresh direct 20M extra on
-// stuck cubes; the 20M direct search as the base captures the same gain —
-// practice i009 20 -> 19 — on every cube, not just stuck ones: on fresh set
-// gen5 it finds a 16 for i010 where 10M direct only found 19.)
+// shorter solution.
 //
-// Then a symmetry sweep on cubes still at 20 moves or more: two whole-cube
-// rotations, rot4 and rot8 (see below), 5,000,000 nodes each, best-of, with a
-// global sweep budget of 20,000,000 nodes (the first two stuck cubes in id
-// order). The rotations were picked by measurement, not guessing: a full
-// 48-symmetry x 5M sweep over 4 sets (practice + gen1/2/3) improved 5 of 14
-// stuck cubes, and rot4/rot8 were the only rotations that helped on more
-// than one cube (rot4: practice i006, gen2 i010; rot8: gen1 i005, gen3 i004;
-// rot9/rot18 helped only gen3 i003). Mirrors never helped anywhere, so they
-// are not tried. A rotation changes which axis the two-phase search treats
-// as its phase-1 axis, so its search tree is genuinely different — the
-// 5M nodes are all new exploration, unlike a fresh re-run of the direct
-// search, which re-explores its first 10M nodes identically.
+// Then a symmetry sweep on cubes still at 20 moves or more: whole-cube
+// rotations, 5,000,000 nodes each, best-of, with a global sweep budget of
+// 50,000,000 nodes. The first TWO stuck cubes (in id order) are swept with
+// THREE rotations — rot4, rot8 and rot9 (see below); the next two stuck
+// cubes with rot4 and rot8, as in v6. This is a strict superset of v6's
+// searches: every v6 search is also done here, so v7 can never score below
+// v6 on any set; the only new cost is two extra rot9 searches (+10M nodes).
+// Why rot9, and why only the first two cubes: measured over 8 sets, rot9
+// hits where rot4/rot8 miss — gen3 i003 21->19 and gen6 i001 20->19, both on
+// one of the first two stuck cubes — while replacing rot8 with rot9 (E1b2)
+// LOSES gen5 (-4,760, misses i003 rot8 21->20) and gen7 (-6,478, rot9 finds
+// i007 20->19 where rot8 finds 20->18), and giving rot9 to a third stuck
+// cube would need a 55M sweep budget (355M total, worst-case sandbox
+// ~54.3 s — over the hard ~54 s limit), so the second stuck cube is where
+// rot9 stops. Giving rot9 only to the first stuck cube (E1a) keeps gen6
+// but misses gen3 i003.
 //
-// Total node budget is bounded at 320,000,000 no matter the set
-// (300M base + 20M sweep). Every search runs until a fixed node budget is
+// Total node budget is bounded at 350,000,000 no matter the set
+// (300M base + 50M sweep). Every search runs until a fixed node budget is
 // spent looking for shorter solutions, never the wall clock, so two
 // executions write the same bytes. If a budget runs out before any solution
 // is found (a first solution costs up to ~2.6M nodes on practice), fall back
 // to the baseline's first-solution search so every cube is always answered.
 //
-// Measured (harness, kit scorer): practice 702,992 (ties v4), gen1 708,542
-// (+5,531 vs v4), gen2 727,729 (+4,760), gen3 706,460 (ties v4), gen4 736,020
-// (+4,861), gen5 735,122 (+22,575) — never worse than v4 on any of the 6
-// sets, mean +6,288 per set. Local wall ~14-17 s per run.
+// Measured (harness, kit scorer): practice 707,227 (tie v6),
+// gen1 708,542 (tie), gen2 727,729 (tie), gen3 720,935 (+10,292 vs v6),
+// gen4 736,020 (tie), gen5 740,653 (tie), gen6 711,735 (+5,531 vs v6),
+// gen7 720,552 (tie) — mean +1,978/set over v6, never worse than v6
+// anywhere. Local wall ~18 s per run.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cube, moveName } from './cube.mjs';
@@ -40,7 +43,7 @@ import { initTables, solve } from './twophase.mjs';
 const NODES_DIRECT = 20000000;
 const NODES_INVERSE = 10000000;
 const NODES_SWEEP = 5000000;
-const SWEEP_BUDGET = 20000000;
+const SWEEP_BUDGET = 50000000;
 const MAX_LENGTH = 22;
 const STUCK_AT = 20;
 
@@ -105,9 +108,12 @@ function symmetryMaps(M) {
 }
 // rot4: 90 deg about the x (R-L) axis: x->x, y->z, z->-y.
 // rot8: 180 deg about the (1,1,0) diagonal: x<->y, z->-z (U<->R, F<->B).
+// rot9: 90 deg about the z (F-B) axis: x->-y, y->x, z->z. Only the first two
+// stuck cubes get rot9 (see header); the rest get rot4/rot8 only.
 const SWEEP_ROTATIONS = [
   [[1, 0, 0], [0, 0, 1], [0, -1, 0]],
   [[0, 1, 0], [1, 0, 0], [0, 0, -1]],
+  [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
 ].map(symmetryMaps);
 const SWEEP_ROTATIONS_INV = SWEEP_ROTATIONS.map((m) => symmetryMaps(m.inv));
 
@@ -172,11 +178,15 @@ for (const id of ids) {
   best.set(id, { cube, moves });
 }
 let sweepBudget = SWEEP_BUDGET;
+let stuckSeen = 0;
 for (const id of ids) {
   const entry = best.get(id);
   if (sweepBudget < NODES_SWEEP) break;
   if (entry.moves === null || entry.moves.length < STUCK_AT) continue;
-  for (let v = 0; v < SWEEP_ROTATIONS.length; v++) {
+  stuckSeen++;
+  // First two stuck cubes: rot4, rot8, rot9. Later stuck cubes: rot4, rot8.
+  const nRot = stuckSeen <= 2 ? SWEEP_ROTATIONS.length : 2;
+  for (let v = 0; v < nRot; v++) {
     if (sweepBudget < NODES_SWEEP) break;
     const rotated = transformCube(entry.cube, SWEEP_ROTATIONS[v]);
     const found = search(rotated, NODES_SWEEP);
